@@ -38,6 +38,17 @@ Found by disassembling FalloutNV.exe 1.4.0.525:
   It has no hooks or patches and only calls the engine's own functions.
   Settings are in `NVSE\Plugins\NavCutRefresh.ini`.
 
+## Wasteland Forts bug fixes (version 3)
+
+Written against Wasteland Forts v16. Each has a switch under `[Fixes]` in the INI.
+
+- **Fireballs in the sky:** the howitzer places `FXNellisArtilleryStrike01` per shell and never removes it. Each one is
+  deleted 20 s after it's seen, including ones already in a save.
+- **Blueprints:** entries that can't be spawned safely are removed and logged with the reason.
+- **Water Tank:** the plan is kept once the fort is started, so the tank can be moved. Extra tanks can be scrapped.
+- **Hidden alerts:** a banner (`menus/prefabs/WFFixes/alert.xml`) shows when a piece is out of range, and corner
+  messages move out from behind the item list while the build menu is open.
+
 ## Building the DLL
 
 GitHub Actions builds it on every push (`.github/workflows/build.yml`). The workflow
