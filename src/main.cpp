@@ -23,6 +23,13 @@
 //   TESObjectREFR vtable +0x1D0  NiNode *GetNiNode() (what the manager itself uses before processing)
 //   Collision layers that produce a cut (collector 0x6C2210): ANIMSTATIC, CLUTTER, PROPS, DEBRIS_LARGE,
 //   TRANSPARENT_SMALL_ANIM. STATIC does not.
+//
+// Many buildable pieces use vanilla meshes whose collision is on the STATIC layer, so flagging them is not
+// enough. For player-placed pieces the plugin switches those bodies to ANIMSTATIC on the live object just
+// before asking for the cut. Mesh files are not touched. This is the same operation as JIP LN NVSE's
+// SetCollisionObjLayerType, and the offsets below are the ones JIP uses for 1.4.0.525. The engine clones the
+// mesh again whenever an object's 3D reloads, which puts STATIC back, so a changed root node also counts as
+// a change that needs a rebuild.
 
 #include "nvse/PluginAPI.h"
 #include "nvse/GameAPI.h"
@@ -42,6 +49,21 @@ namespace
 	constexpr UInt32 kAddr_ObstacleManager_AddObstacle = 0x6C0C30;
 	constexpr UInt32 kVtbl_IsObstacle = 0x15C;
 	constexpr UInt32 kVtbl_GetNiNode = 0x1D0;
+
+	// NiAVObject / Havok layout (JIP LN NVSE internal/netimmerse.h, internal/havok.h)
+	constexpr UInt32 kVtbl_NiObject_GetAsNiNode = 0x0C;
+	constexpr UInt32 kNiAVObject_CollisionObject = 0x1C;
+	constexpr UInt32 kNiNode_ChildData = 0xA0;
+	constexpr UInt32 kNiNode_ChildEnd = 0xA6;            // UInt16, first unused slot
+	constexpr UInt32 kCollisionObject_WorldObj = 0x10;   // bhkWorldObject*
+	constexpr UInt32 kBhkRefObject_HkObject = 0x08;      // hkpWorldObject*
+	constexpr UInt32 kHkpWorldObject_World = 0x08;
+	constexpr UInt32 kHkpWorldObject_Type = 0x28;        // 1 = hkpRigidBody
+	constexpr UInt32 kHkpWorldObject_Layer = 0x2C;       // UInt8
+	constexpr UInt32 kVtbl_bhkWorldObject_UpdateCollisionFilter = 0xC4;
+	constexpr UInt8 kLayer_Static = 1;
+	constexpr UInt8 kLayer_AnimStatic = 2;
+
 	constexpr UInt32 kRefFlag_Disabled = 0x00000800;
 	constexpr UInt32 kRefFlag_Deleted = 0x00000020;
 
@@ -52,6 +74,7 @@ namespace
 		int settleMs = 400;                // a moved object must hold still this long before its cut is rebuilt
 		int maxRefreshPerScan = 24;        // spreads work out when many objects settle at once
 		bool refreshCreatedOnSight = true; // rebuild cuts of player-placed (0xFF) objects once when first seen
+		bool fixStaticLayer = true;        // let player-placed pieces with STATIC collision cut navmesh
 		int cellRadius = 2;                // exterior cells around the player (2 = the default 5x5 grid)
 		bool verbose = false;
 	} g_cfg;
@@ -61,6 +84,7 @@ namespace
 		float pos[3];
 		float rot[3];
 		float scale;
+		void *root;                        // 3D root the last cut was built from
 		DWORD changedAt;
 		UInt32 lastSeenScan;
 		bool pending;
@@ -70,6 +94,7 @@ namespace
 	UInt32 g_frame = 0;
 	UInt32 g_scan = 0;
 	UInt32 g_totalRefreshed = 0;
+	UInt32 g_totalLayerFixed = 0;
 	bool g_inGame = false;
 
 	template <typename T>
@@ -77,6 +102,39 @@ namespace
 	{
 		const UInt32 fn = (*reinterpret_cast<UInt32 *const *>(obj))[offset / 4];
 		return ThisStdCall<T>(fn, obj);
+	}
+
+	template <typename T>
+	T &Field(void *obj, UInt32 offset) { return *reinterpret_cast<T *>(static_cast<UInt8 *>(obj) + offset); }
+
+	bool IsPlayerPlaced(const TESObjectREFR *ref) { return (ref->refID >> 24) == 0xFF; }
+
+	void *RootNode(TESObjectREFR *ref) { return VCall<void *>(ref, kVtbl_GetNiNode); }
+
+	// Moves every STATIC rigid body under obj to ANIMSTATIC. Returns how many were changed.
+	int FixStaticLayer(void *obj, int depth = 0)
+	{
+		if (!obj || depth > 32)
+			return 0;
+		int changed = 0;
+		if (void *col = Field<void *>(obj, kNiAVObject_CollisionObject))
+			if (void *worldObj = Field<void *>(col, kCollisionObject_WorldObj))
+				if (void *body = Field<void *>(worldObj, kBhkRefObject_HkObject))
+					if (Field<UInt8>(body, kHkpWorldObject_Type) == 1 && Field<UInt8>(body, kHkpWorldObject_Layer) == kLayer_Static)
+					{
+						Field<UInt8>(body, kHkpWorldObject_Layer) = kLayer_AnimStatic;
+						if (Field<void *>(body, kHkpWorldObject_World))
+							VCall<void>(worldObj, kVtbl_bhkWorldObject_UpdateCollisionFilter);
+						++changed;
+					}
+		if (void *node = VCall<void *>(obj, kVtbl_NiObject_GetAsNiNode))
+		{
+			void **children = Field<void **>(node, kNiNode_ChildData);
+			const UInt16 count = Field<UInt16>(node, kNiNode_ChildEnd);
+			for (UInt16 i = 0; children && i < count; ++i)
+				changed += FixStaticLayer(children[i], depth + 1);
+		}
+		return changed;
 	}
 
 	void *ObstacleManager() { return CdeclCall<void *>(kAddr_ObstacleManager_GetSingleton); }
@@ -110,7 +168,7 @@ namespace
 			return false;
 		if (!VCall<bool>(ref, kVtbl_IsObstacle))
 			return false;
-		return VCall<void *>(ref, kVtbl_GetNiNode) != nullptr;
+		return RootNode(ref) != nullptr;
 	}
 
 	void CollectCells(std::vector<TESObjectCELL *> &out)
@@ -152,34 +210,40 @@ namespace
 				TESObjectREFR *ref = node->data;
 				if (!Candidate(ref))
 					continue;
+				void *root = RootNode(ref);
 				auto it = g_tracked.find(ref->refID);
 				if (it == g_tracked.end())
 				{
 					Tracked t{};
 					Snapshot(t, ref);
+					t.root = root;
 					t.changedAt = now;
 					t.lastSeenScan = g_scan;
-					t.pending = g_cfg.refreshCreatedOnSight && (ref->refID >> 24) == 0xFF;
+					t.pending = g_cfg.refreshCreatedOnSight && IsPlayerPlaced(ref);
 					g_tracked.emplace(ref->refID, t);
 					continue;
 				}
 				Tracked &t = it->second;
 				t.lastSeenScan = g_scan;
-				if (Moved(t, ref))
+				const bool reloaded = t.root != root && g_cfg.fixStaticLayer && IsPlayerPlaced(ref);
+				if (Moved(t, ref) || reloaded)
 				{
 					Snapshot(t, ref);
+					t.root = root;
 					t.changedAt = now;
 					t.pending = true;
 				}
 				else if (t.pending && budget > 0 && now - t.changedAt >= static_cast<DWORD>(g_cfg.settleMs))
 				{
+					const int fixed = g_cfg.fixStaticLayer && IsPlayerPlaced(ref) ? FixStaticLayer(root) : 0;
+					g_totalLayerFixed += fixed;
 					RefreshObstacle(ref);
 					t.pending = false;
 					--budget;
 					++g_totalRefreshed;
 					if (g_cfg.verbose)
-						_MESSAGE("refreshed %08X (base %08X) at %.0f %.0f %.0f", ref->refID, ref->baseForm->refID,
-								 ref->posX, ref->posY, ref->posZ);
+						_MESSAGE("refreshed %08X (base %08X) at %.0f %.0f %.0f, STATIC bodies fixed: %d", ref->refID, ref->baseForm->refID,
+								 ref->posX, ref->posY, ref->posZ, fixed);
 				}
 			}
 		}
@@ -205,11 +269,12 @@ namespace
 		g_cfg.settleMs = (std::max)(0, get("iSettleMs", g_cfg.settleMs));
 		g_cfg.maxRefreshPerScan = (std::max)(1, get("iMaxRefreshPerScan", g_cfg.maxRefreshPerScan));
 		g_cfg.refreshCreatedOnSight = get("bRefreshPlayerPlacedOnLoad", 1) != 0;
+		g_cfg.fixStaticLayer = get("bFixStaticLayer", 1) != 0;
 		g_cfg.cellRadius = (std::clamp)(get("iCellRadius", g_cfg.cellRadius), 0, 5);
 		g_cfg.verbose = get("bVerboseLog", 0) != 0;
-		_MESSAGE("config: enabled=%d scanEvery=%d settleMs=%d maxPerScan=%d refreshOnLoad=%d radius=%d verbose=%d",
+		_MESSAGE("config: enabled=%d scanEvery=%d settleMs=%d maxPerScan=%d refreshOnLoad=%d fixStatic=%d radius=%d verbose=%d",
 				 g_cfg.enabled, g_cfg.scanEveryFrames, g_cfg.settleMs, g_cfg.maxRefreshPerScan,
-				 g_cfg.refreshCreatedOnSight, g_cfg.cellRadius, g_cfg.verbose);
+				 g_cfg.refreshCreatedOnSight, g_cfg.fixStaticLayer, g_cfg.cellRadius, g_cfg.verbose);
 	}
 
 	void MessageHandler(NVSEMessagingInterface::Message *msg)
@@ -226,7 +291,7 @@ namespace
 			g_tracked.clear();
 			g_inGame = false;
 			if (g_cfg.verbose)
-				_MESSAGE("session total refreshed: %u", g_totalRefreshed);
+				_MESSAGE("session total refreshed: %u, STATIC bodies fixed: %u", g_totalRefreshed, g_totalLayerFixed);
 			break;
 		case NVSEMessagingInterface::kMessage_MainGameLoop:
 			if (g_cfg.enabled && g_inGame && ++g_frame % g_cfg.scanEveryFrames == 0)
@@ -243,7 +308,7 @@ bool NVSEPlugin_Query(const NVSEInterface *nvse, PluginInfo *info)
 {
 	info->infoVersion = PluginInfo::kInfoVersion;
 	info->name = "NavCutRefresh";
-	info->version = 1;
+	info->version = 2;
 	if (nvse->isEditor)
 		return false;
 	if (nvse->runtimeVersion != RUNTIME_VERSION_1_4_0_525)
