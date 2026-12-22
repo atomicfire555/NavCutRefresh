@@ -1,0 +1,8 @@
+<!-- Wasteland Forts fixes: warning banner shown under the build menu's mode bar. Injected into HUDMainMenu and
+     driven by NavCutRefresh.dll (_on, _msg, _cx = centre of the build menu). -->
+<rect name="WFAlert"> <locus> &true; </locus> <depth> 60 </depth>
+ <_on> 0 </_on> <_msg> </_msg> <_cx> 640 </_cx>
+ <visible> <copy src="me()" trait="_on"/> </visible> <x> <copy src="me()" trait="_cx"/> <sub> 340 </sub> </x> <y> 110 </y> <width> 680 </width> <height> 36 </height>
+<image name="bar"> <filename> interface\wastelandforts\atomic\dim.dds </filename> <zoom> -1 </zoom> <x> 0 </x> <y> 0 </y> <width> 680 </width> <height> 36 </height> <depth> 1 </depth> </image>
+<text name="msg"> <systemcolor> &nosystemcolor; </systemcolor> <font> 2 </font> <red> 255 </red> <green> 96 </green> <blue> 72 </blue> <string> <copy src="parent()" trait="_msg"/> </string> <x> 340 </x> <y> 6 </y> <depth> 3 </depth> <wrapwidth> 664 </wrapwidth> <justify> &center; </justify> </text>
+</rect>
