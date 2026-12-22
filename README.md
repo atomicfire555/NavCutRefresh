@@ -25,16 +25,17 @@ Found by disassembling FalloutNV.exe 1.4.0.525:
   - 128 of them used STATIC-collision meshes; these point at copies under
     `meshes\WastelandForts\NavCut\` with the layer changed to ANIMSTATIC (2-4 bytes per mesh).
     The originals are untouched.
-  - 455 use vanilla meshes, so they're flagged only. They cut if the vanilla mesh already has a
-    valid layer; ones with STATIC collision are harmless no-ops until converted (needs your
-    mesh BSAs).
+  - 455 use vanilla meshes, so they're flagged only. Ones with STATIC collision are handled by the DLL
+    while the game runs (version 2, `bFixStaticLayer`), so no BSA extraction is needed.
   - Not flagged, on purpose: floors, pallets, stairs, rugs and other walk-on pieces; enterable
     buildings (tents, shacks, barracks, towers); furniture NPCs sit or sleep in; doors (the
     engine already handles them); wall-mounted or flat items; tiny clutter; and markers.
     `docs/object_list.csv` shows the decision for every object.
 - **`NavCutRefresh.dll`**: every 10 frames it checks loaded cells for flagged objects that
   moved. Once a moved object holds still for 0.4 s, it asks the engine to rebuild that
-  object's cut. It has no hooks or patches and only calls the engine's own function.
+  object's cut. For player-placed pieces with STATIC collision it first
+  switches the live object to ANIMSTATIC, and repeats that when the object's 3D reloads.
+  It has no hooks or patches and only calls the engine's own functions.
   Settings are in `NVSE\Plugins\NavCutRefresh.ini`.
 
 ## Building the DLL
@@ -65,6 +66,7 @@ uninstall: remove it and the flags and meshes revert.
    `refreshed <refID> ...` about half a second after you place it.
 4. Watch the settler go around it. If they still walk into it, send the log and tell me
    which object you used.
+   Lines for vanilla-mesh pieces should end in `STATIC bodies fixed: 1` or more.
 5. Set `bVerboseLog=0` when you're done.
 
 ## Addresses used (FalloutNV.exe 1.4.0.525)
